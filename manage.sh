@@ -29,7 +29,7 @@ hermes-agents-quickstart 統合管理スクリプト
 
 ビルド・更新:
   build         (開発用) hermes-agent サブモジュールを取得してローカルビルド
-  update        公式Dockerイメージを最新版に更新 (docker compose pull)
+  update        公式Dockerイメージを更新 (例: ./manage.sh update [gateway|all] [--apply] [--prune])
 
 個別サービス管理 (後方互換):
   hermes        Hermes Agent 単体操作
@@ -41,17 +41,14 @@ hermes-agents-quickstart 統合管理スクリプト
   status        コンテナの稼働状況を表示
 
 コマンド例:
-  ./manage.sh run              前回の起動構成を再開 (ワンコマンド起動)
-  ./manage.sh bot up           Discord等ボット常駐 (WebUI無効・メモリ節約)
-  ./manage.sh search up        WebUI + SearXNG を起動 (推奨)
-  ./manage.sh search down      WebUI + SearXNG を停止
-  ./manage.sh gateway up       WebUI のみ起動
-  ./manage.sh full up          全機能 (Firecrawl含む) を起動
-  ./manage.sh down             全サービスを一括停止
-  ./manage.sh cli              ターミナルで対話型CLIを起動
-  ./manage.sh cli search       SearXNG (Web検索) 連動で対話型CLIを起動
-  ./manage.sh build            ローカルでソースからビルド
-  ./manage.sh update           公式イメージを最新に更新
+  ./manage.sh run                           前回の起動構成を再開 (ワンコマンド起動)
+  ./manage.sh bot up                        Discord等ボット常駐 (WebUI無効・メモリ節約)
+  ./manage.sh search up                     WebUI + SearXNG を起動 (推奨)
+  ./manage.sh gateway up                    WebUI のみ起動
+  ./manage.sh full up                       全機能 (Firecrawl含む) を起動
+  ./manage.sh update gateway --apply --prune Hermes本体のみ安全更新・再作成・旧イメージ削除
+  ./manage.sh down                          全サービスを一括停止
+  ./manage.sh status                        全サービスの稼働状況を表示
 HELP_EOF
 }
 
@@ -64,73 +61,135 @@ ensure_config() {
     fi
 }
 
+# 非ブロッキングのセキュリティ警告（デフォルト値の検出）
+check_env_warnings() {
+    local dashboard_enabled="${1:-1}"
+    if [ ! -f "$DIR/.env" ]; then
+        return 0
+    fi
+
+    if ! grep -q "^SEARXNG_SECRET=" "$DIR/.env" 2>/dev/null; then
+        echo "警告: .env に SEARXNG_SECRET が未設定です（デフォルト値を使用中）。本番では 'openssl rand -hex 32' 等での設定を推奨します。" >&2
+    fi
+
+    if [ "$dashboard_enabled" = "1" ]; then
+        local dash_pass
+        dash_pass=$(grep "^HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=" "$DIR/.env" 2>/dev/null | cut -d= -f2- || true)
+        if [ "$dash_pass" = "hermes_secure_pass" ] || [ "$dash_pass" = "change_me_to_strong_random_password" ]; then
+            echo "警告: .env の HERMES_DASHBOARD_BASIC_AUTH_PASSWORD がサンプル値のままです。変更を推奨します。" >&2
+        fi
+    fi
+}
+
 # 起動構成の永続化
 save_last_run() {
     mkdir -p "$DIR/data"
     echo "$*" > "$DIR/data/.last_run"
 }
 
-# i-cag ブリッジ (#small-talk 用) の常駐保証
-# ブリッジは hermes (gateway) コンテナ内の独立プロセスで、コンテナ再作成に付いてこない。
-# run のたびに PID ファイルと /proc で生存を確認し、落ちていれば起動し直す。
-# ブリッジ側の問題で起動処理自体を止めないよう、この関数は常に戻り値 0 を返す。
-ensure_icag_bridge() {
-    # gateway コンテナが exec を受け付けるまで少し待つ (up 直後の再作成直後対策)
-    local tries=0
-    while ! docker compose exec -T gateway true >/dev/null 2>&1; do
-        tries=$((tries + 1))
-        if [ "$tries" -ge 10 ]; then
-            return 0
-        fi
-        sleep 1
-    done
-    # shellcheck disable=SC2016
-    local check='pid=$(cat /opt/data/tools/i_cag_bridge.pid 2>/dev/null); [ -n "$pid" ] && [ -r /proc/$pid/cmdline ] && tr "\0" " " < /proc/$pid/cmdline | grep -q i_cag_bridge'
-    if docker compose exec -T gateway sh -c "$check" >/dev/null 2>&1; then
-        echo "i-cag ブリッジ: 稼働中 (そのまま)"
-        return 0
+# ホスト固有の起動後フック (.gitignore 対象)
+# ホスト固有の常駐プロセス起動や疎通確認は hooks/post-up.sh に外出しする。
+run_post_up_hook() {
+    local hook="$DIR/hooks/post-up.sh"
+    if [ -x "$hook" ]; then
+        echo "post-up フックを実行しています: hooks/post-up.sh"
+        "$hook" || echo "警告: hooks/post-up.sh が異常終了しました (処理は継続します)" >&2
     fi
-    echo "i-cag ブリッジ: 停止しているため起動します"
-    docker compose exec -d gateway sh -c 'cd /opt/data/tools && nohup /opt/hermes/.venv/bin/python i_cag_bridge.py >> i_cag_bridge.log 2>&1' || true
-    # PID ファイルは Discord ログイン完了 (on_ready) 後に書かれるため、最大20秒ポーリングする
-    local waited=0
-    while [ "$waited" -lt 20 ]; do
-        if docker compose exec -T gateway sh -c "$check" >/dev/null 2>&1; then
-            echo "i-cag ブリッジ: 起動しました"
-            return 0
-        fi
-        sleep 2
-        waited=$((waited + 2))
+}
+
+# 現在の Hermes Agent バージョン取得（稼働中コンテナがある場合のみ）
+get_hermes_version() {
+    docker compose exec -T gateway hermes --version 2>/dev/null | head -n 1 || echo "(未起動)"
+}
+
+# イメージ更新・適用・整理処理
+handle_update() {
+    local scope="all"
+    local do_apply=0
+    local do_prune=0
+    local arg
+
+    for arg in "$@"; do
+        case "$arg" in
+            gateway|hermes)
+                scope="gateway"
+                ;;
+            all)
+                scope="all"
+                ;;
+            --apply)
+                do_apply=1
+                ;;
+            --prune)
+                do_prune=1
+                ;;
+            *)
+                echo "不明なオプションです: $arg (gateway, all, --apply, --prune)"
+                exit 1
+                ;;
+        esac
     done
-    echo "i-cag ブリッジ: 起動を確認できませんでした (data/tools/i_cag_bridge.log を確認してください)"
-    return 0
+
+    local before_ver
+    before_ver=$(get_hermes_version)
+    echo "更新前バージョン: $before_ver"
+
+    if [ "$scope" = "gateway" ]; then
+        echo "Hermes Gateway イメージを最新に更新しています..."
+        docker compose pull gateway
+    else
+        echo "公式イメージ（--profile search 含む）を最新に更新しています..."
+        docker compose --profile search pull
+    fi
+    echo "イメージの更新が完了しました。"
+
+    if [ "$do_apply" -eq 1 ]; then
+        local last_file="$DIR/data/.last_run"
+        local dash_val="1"
+        if [ -f "$last_file" ] && grep -q "^bot up" "$last_file" 2>/dev/null; then
+            dash_val="0"
+        fi
+        if [ "$scope" = "gateway" ]; then
+            echo "Hermes Gateway コンテナのみを再作成しています (--no-deps, HERMES_DASHBOARD=$dash_val)..."
+            HERMES_DASHBOARD="$dash_val" docker compose --profile search up -d --no-deps gateway
+        else
+            echo "構成を再適用しています (HERMES_DASHBOARD=$dash_val)..."
+            HERMES_DASHBOARD="$dash_val" docker compose --profile search up -d
+        fi
+        run_post_up_hook
+        local after_ver
+        after_ver=$(get_hermes_version)
+        echo "更新後バージョン: $after_ver"
+        echo "ヒント: 設定スキーマが自動移行された場合、バックアップは data/backups/config/ に保存されます。"
+    fi
+
+    if [ "$do_prune" -eq 1 ]; then
+        echo "不要な旧 Docker イメージを削除しています..."
+        docker image prune -f
+    fi
 }
 
 # 前回起動構成の再実行
 handle_run() {
     local last_file="$DIR/data/.last_run"
-    local rc=0
     if [ -f "$last_file" ]; then
         local last_cmd
-        last_cmd=$(head -n 1 "$last_file" | tr -d '
-')
+        last_cmd=$(head -n 1 "$last_file" | tr -d '\r')
         if [ -n "$last_cmd" ]; then
             echo "前回の起動構成を再実行します: ./manage.sh $last_cmd"
             # shellcheck disable=SC2086
-            "$DIR/manage.sh" $last_cmd || rc=$?
-            ensure_icag_bridge
-            return $rc
+            "$DIR/manage.sh" $last_cmd
+            return $?
         fi
     fi
     echo "初回起動のため、推奨構成 (WebUI + SearXNG) で起動します: ./manage.sh search up"
-    "$DIR/manage.sh" search up || rc=$?
-    ensure_icag_bridge
-    return $rc
+    "$DIR/manage.sh" search up
 }
 
 # SearXNG 検索連動 CLI 起動
 run_cli_search() {
     ensure_config
+    check_env_warnings "0"
     save_last_run "cli" "search"
     echo "SearXNG を内部ネットワークで起動しています..."
     docker compose --profile search up -d searxng
@@ -188,9 +247,11 @@ case "$TARGET" in
         case "$ACTION" in
             up)
                 ensure_config
+                check_env_warnings "0"
                 save_last_run "bot" "up"
                 echo "Hermes Bot + SearXNG (WebUIなし・メモリ節約構成) を起動しています..."
                 HERMES_DASHBOARD=0 docker compose --profile search up -d
+                run_post_up_hook
                 echo "起動完了: Discord等のボットがバックグラウンド常駐しました (WebUI: 無効 / SearXNG: 内部DNS: searxng:8080)"
                 ;;
             down)
@@ -214,9 +275,11 @@ case "$TARGET" in
         case "$ACTION" in
             up)
                 ensure_config
+                check_env_warnings "1"
                 save_last_run "search" "up"
                 echo "WebUI + SearXNG (推奨軽量構成) を起動しています..."
                 docker compose --profile search up -d
+                run_post_up_hook
                 echo "起動完了: WebUI (http://127.0.0.1:9119) / SearXNG (内部DNS: searxng:8080)"
                 ;;
             down)
@@ -243,9 +306,11 @@ case "$TARGET" in
         case "$ACTION" in
             up)
                 ensure_config
+                check_env_warnings "1"
                 save_last_run "gateway" "up"
                 echo "Hermes Gateway (WebUI 最小構成) を起動しています..."
                 docker compose up -d gateway
+                run_post_up_hook
                 echo "起動完了: WebUI (http://127.0.0.1:9119)"
                 ;;
             down)
@@ -276,6 +341,7 @@ case "$TARGET" in
     searxng)
         case "$ACTION" in
             up)
+                check_env_warnings "0"
                 echo "SearXNG を起動しています..."
                 docker compose --profile search up -d searxng
                 echo "SearXNG が内部ネットワークで起動しました (searxng:8080)。"
@@ -316,11 +382,13 @@ case "$TARGET" in
         case "$ACTION" in
             up)
                 ensure_config
+                check_env_warnings "1"
                 save_last_run "full" "up"
                 echo "=== 1. WebUI + SearXNG を起動 ==="
                 docker compose --profile search up -d
                 echo "=== 2. Firecrawl を起動 ==="
                 "$DIR/services/firecrawl/run.sh" up
+                run_post_up_hook
                 echo "全サービスが内部ネットワーク上で起動しました。"
                 echo "WebUI: http://127.0.0.1:9119"
                 echo 'ヒント: Firecrawl による本文抽出を有効にするには、data/config.yaml の extract_backend を "firecrawl" に設定してください。'
@@ -370,9 +438,8 @@ case "$TARGET" in
         ;;
 
     update|pull)
-        echo "公式イメージを最新に更新しています..."
-        docker compose pull
-        echo "イメージの更新が完了しました。"
+        shift
+        handle_update "$@"
         ;;
 
     down)

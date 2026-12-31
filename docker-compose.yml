@@ -51,11 +51,17 @@ services:
       - SETUID
     security_opt:
       - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "/command/s6-svstat /run/service/main-hermes 2>/dev/null | grep -q '^up '"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
     logging: *default-logging
     deploy:
       resources:
         limits:
-          memory: 1G
+          memory: ${HERMES_MEM_LIMIT:-1G}
     command: ["gateway", "run"]
 
   # ----------------------------------------------------
@@ -93,7 +99,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1G
+          memory: ${HERMES_MEM_LIMIT:-1G}
     command: ["hermes"]
 
   # ----------------------------------------------------
@@ -127,4 +133,4 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: ${SEARXNG_MEM_LIMIT:-256M}
