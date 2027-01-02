@@ -42,19 +42,22 @@
 
 ```text
 hermes-agents-quickstart/
-├── docker-compose.yml       # 基本コンテナ定義 (公式プリビルトイメージ利用)
-├── docker-compose.build.yml # (開発用) ローカルビルド用オーバーレイ
-├── .env.example             # 環境変数テンプレート（UID/GID, Basic認証, 内部DNS）
-├── .gitignore               # Git 除外設定
-├── manage.sh                # 統合管理スクリプト (Profiles / build 対応)
-├── config.yaml.example      # Hermes Agent 設定テンプレート
-├── data/                    # Hermes データディレクトリ（コンテナ側 /opt/data）
-│   ├── .gitkeep             # ディレクトリ保持用（実行時データはGit除外）
+├── docker-compose.yml               # 基本コンテナ定義 (公式プリビルトイメージ利用)
+├── docker-compose.build.yml         # (開発用) ローカルビルド用オーバーレイ
+├── docker-compose.override.yml.example # ホスト固有サイドカー拡張のひな形 (コピー先 docker-compose.override.yml はGit除外)
+├── .env.example                     # 環境変数テンプレート（UID/GID, イメージ固定, メモリ制限, Basic認証, 内部DNS）
+├── .gitignore                       # Git 除外設定
+├── manage.sh                        # 統合管理スクリプト (Profiles / build / update 対応)
+├── config.yaml.example              # Hermes Agent 設定テンプレート
+├── hooks/                           # ホスト固有の起動後フック（hooks/*.sh はGit除外）
+│   └── post-up.sh.example           # ステートレス後処理フックのひな形
+├── data/                            # Hermes データディレクトリ（コンテナ側 /opt/data）
+│   ├── .gitkeep                     # ディレクトリ保持用（実行時データはGit除外）
 │   └── (スキル、記憶、セッション、state.db は起動時にゼロから生成されます)
-├── services/                # セルフホスト検索・抽出サービス
-│   ├── searxng/             # SearXNG 設定 (Compose統合)
-│   └── firecrawl/           # Firecrawl 設定 (内部ネットワーク連携)
-└── workspace/               # 作業ディレクトリ（コンテナ側 /workspace）
+├── services/                        # セルフホスト検索・抽出サービス
+│   ├── searxng/                     # SearXNG 設定 (Compose統合)
+│   └── firecrawl/                   # Firecrawl 設定 (内部ネットワーク連携)
+└── workspace/                       # 作業ディレクトリ（コンテナ側 /workspace）
 ```
 
 ---
@@ -190,6 +193,36 @@ Hermes Agent は、対話 TUI で設定を行ったあと、`gateway` をバッ�
 
 ---
 
+## 環境変数（`.env` の任意設定）
+
+`.env.example` をコピーした `.env` では、以下の任意変数を指定してイメージの固定やメモリ上限を調整できます。
+
+| 変数名 | デフォルト値 | 説明・例 |
+|---|---|---|
+| `HERMES_IMAGE` | `nousresearch/hermes-agent:latest` | Hermes Agent イメージの指定（本番ではタグ固定推奨。例: `nousresearch/hermes-agent:v1.1.2`） |
+| `SEARXNG_IMAGE` | `searxng/searxng:latest` | SearXNG イメージの指定（本番ではタグ固定推奨。例: `searxng/searxng:2026.12.1`） |
+| `HERMES_MEM_LIMIT` | `1G` | `gateway` / `cli` のメモリ上限（VPS の物理メモリに応じて調整） |
+| `SEARXNG_MEM_LIMIT` | `256M` | `searxng` のメモリ上限 |
+
+---
+
+## ホスト固有の拡張（`docker-compose.override.yml` / `hooks/post-up.sh`）
+
+リポジトリ本体をクリーンに保ったままホスト固有の拡張を行うため、以下の2つのひな形を用意しています（コピー先は `.gitignore` 対象）。
+
+```bash
+# サイドカーサービスの追加（最小権限・agent_internal 参加サンプル）
+cp docker-compose.override.yml.example docker-compose.override.yml
+
+# 起動後・更新後のステートレスな後処理フック（稼働確認・通知など）
+cp hooks/post-up.sh.example hooks/post-up.sh
+chmod +x hooks/post-up.sh
+```
+
+- `hooks/post-up.sh` が実行可能権限付きで存在する場合、`./manage.sh` の各 `up` および `update --apply` 完了後に自動実行されます。
+
+---
+
 ## 停止とステータス確認・更新
 
 ```bash
@@ -199,9 +232,18 @@ Hermes Agent は、対話 TUI で設定を行ったあと、`gateway` をバッ�
 # 起動中の全サービスを一括停止
 ./manage.sh down
 
-# 公式イメージを最新版に更新 (pull)
+# 公式イメージの更新のみ（pull のみ・コンテナ再作成なし）
 ./manage.sh update
+
+# gateway のみ安全更新・再作成（--no-deps、data/.last_run の構成・HERMES_DASHBOARD を維持しヘルス状態を表示）
+./manage.sh update gateway --apply
+
+# 全対象イメージを更新し、data/.last_run の構成を再適用したうえで旧イメージを削除
+./manage.sh update all --apply --prune
 ```
+
+> [!NOTE]
+> `update --apply` の前後で Hermes Agent のバージョンを表示します。更新時に設定スキーマが自動移行された場合、元の設定ファイルのバックアップは `data/backups/config/` に保存されます。
 
 ---
 
@@ -229,6 +271,28 @@ ssh -N -L 9119:localhost:9119 <ユーザー名>@<サーバーホスト>
 2. **full 構成（Firecrawl）利用時の `data/config.yaml` 切り替え**
    自動初期化される `data/config.yaml` は、推奨構成に合わせて `extract_backend: "none"`（SearXNG のみ）になっています。
    Firecrawl を含むフル構成（`./manage.sh full up`）で Web ページ本文抽出・Markdown 変換を行う場合は、`data/config.yaml` の `extract_backend` を `"firecrawl"` に変更してください。
+
+3. **1コンテナ＝1プロセス原則（サイドカー分離）**
+   追加の常駐アプリ・プロキシ・ワーカー等は `hermes` コンテナ内に同居させず、`docker-compose.override.yml` に別サイドカーコンテナとして定義してください（`docker-compose.override.yml.example` を参照）。
+
+4. **`hooks/post-up.sh` はステートレスな後処理専用**
+   `hooks/post-up.sh` は稼働確認や通知などのステートレスな後処理に限定し、常駐プロセスやバックグラウンドデーモンの起動には使用しないでください。
+
+5. **リポジトリ操作は非 `root` ユーザーで実施**
+   `git pull` や `./manage.sh` の実行は `docker` グループに所属する非 `root` ユーザーで行い、ファイル所有権の不整合や意図しない権限昇格を防止してください。
+
+6. **タグ固定による段階更新とロールバック手順**
+   本番環境では `.env` で `HERMES_IMAGE` / `SEARXNG_IMAGE` を特定タグに固定し、検証環境で確認してから本番へ反映することを推奨します。障害時のロールバックは以下の手順で行います。
+   1. `.env` の `HERMES_IMAGE` および/または `SEARXNG_IMAGE` を直前の安定タグに戻す。
+   2. 対象に応じて再作成する:
+      ```bash
+      # Hermes 本体のみロールバック
+      ./manage.sh update gateway --apply
+
+      # SearXNG を含めて構成全体を再適用（data/.last_run の構成を維持）
+      ./manage.sh update all --apply
+      ```
+   3. 設定スキーマの自動移行が発生していた場合は、`data/backups/config/` のバックアップから設定を復元して再度 `gateway` を再起動する。
 
 ---
 
