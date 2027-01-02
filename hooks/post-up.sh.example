@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+
+# ホスト固有の起動後フック ひな形
+#
+# 使用方法:
+#   cp hooks/post-up.sh.example hooks/post-up.sh
+#   chmod +x hooks/post-up.sh
+#   （hooks/*.sh は .gitignore 対象のため Git に含まれません）
+#
+# 注意:
+#   - このフックは manage.sh の up / update --apply 後に呼ばれる
+#     ステートレスな後処理専用です（例: 稼働状態の確認、Webhook 通知など）。
+#   - 常駐プロセスやバックグラウンドデーモンをここで起動したり、
+#     hermes コンテナ内に同居させたりしないでください。
+#     常駐サービスは docker-compose.override.yml に別サイドカーコンテナとして分離してください。
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$DIR"
+
+echo "[post-up] コンテナ稼働状況を確認しています..."
+docker compose ps
