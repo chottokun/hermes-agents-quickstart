@@ -41,17 +41,20 @@ A configuration repository for safely, cleanly, and easily running [Hermes Agent
 
 ```text
 hermes-agents-quickstart/
-├── docker-compose.yml       # Primary Compose file (uses official prebuilt image)
-├── docker-compose.build.yml # (Dev) Local build overlay
-├── .env.example             # Environment variable template
-├── .gitignore               # Git exclusion rules
-├── manage.sh                # Unified management script (Profiles / build)
-├── config.yaml.example      # Configuration template for Hermes Agent
-├── data/                    # Persistent data mount (/opt/data)
-├── services/                # Self-hosted search & extract services
-│   ├── searxng/             # SearXNG configuration
-│   └── firecrawl/           # Firecrawl configuration
-└── workspace/               # Host workspace mount (/workspace)
+├── docker-compose.yml               # Primary Compose file (uses official prebuilt image)
+├── docker-compose.build.yml         # (Dev) Local build overlay
+├── docker-compose.override.yml.example # Host-specific sidecar overlay template (docker-compose.override.yml is gitignored)
+├── .env.example                     # Environment variable template (UID/GID, image pinning, memory limits, auth, DNS)
+├── .gitignore                       # Git exclusion rules
+├── manage.sh                        # Unified management script (Profiles / build / update)
+├── config.yaml.example              # Configuration template for Hermes Agent
+├── hooks/                           # Host-specific post-up hooks (hooks/*.sh is gitignored)
+│   └── post-up.sh.example           # Stateless post-up hook template
+├── data/                            # Persistent data mount (/opt/data)
+├── services/                        # Self-hosted search & extract services
+│   ├── searxng/                     # SearXNG configuration
+│   └── firecrawl/                   # Firecrawl configuration
+└── workspace/                       # Host workspace mount (/workspace)
 ```
 
 ---
@@ -177,6 +180,36 @@ After configuring credentials and platform settings in the TUI, Hermes Agent can
 
 ---
 
+## Environment Variables (Optional `.env` Settings)
+
+You can pin container image versions and tune memory limits in `.env`:
+
+| Variable | Default | Description / Example |
+|---|---|---|
+| `HERMES_IMAGE` | `nousresearch/hermes-agent:latest` | Hermes Agent image (pin tags in production, e.g. `nousresearch/hermes-agent:v1.1.2`) |
+| `SEARXNG_IMAGE` | `searxng/searxng:latest` | SearXNG image (pin tags in production, e.g. `searxng/searxng:2026.12.1`) |
+| `HERMES_MEM_LIMIT` | `1G` | Memory limit for `gateway` / `cli` (adjust to host VPS RAM) |
+| `SEARXNG_MEM_LIMIT` | `256M` | Memory limit for `searxng` |
+
+---
+
+## Host-Specific Extensions (`docker-compose.override.yml` / `hooks/post-up.sh`)
+
+To keep the repository clean while adding host-specific extensions, two templates are provided (their copied targets are gitignored):
+
+```bash
+# Add sidecar services (least-privilege example connected to agent_internal)
+cp docker-compose.override.yml.example docker-compose.override.yml
+
+# Stateless post-up / post-update hook (status checks, notifications, etc.)
+cp hooks/post-up.sh.example hooks/post-up.sh
+chmod +x hooks/post-up.sh
+```
+
+- When `hooks/post-up.sh` exists and is executable, `./manage.sh` automatically runs it after `up` and `update --apply`.
+
+---
+
 ## Stop, Status & Update
 
 ```bash
@@ -186,9 +219,18 @@ After configuring credentials and platform settings in the TUI, Hermes Agent can
 # Stop all running services
 ./manage.sh down
 
-# Update official image to latest
+# Pull latest official images only (no container recreation)
 ./manage.sh update
+
+# Safely update & recreate gateway only (--no-deps, preserves data/.last_run profile & HERMES_DASHBOARD, shows health/status)
+./manage.sh update gateway --apply
+
+# Pull all images, reapply the saved data/.last_run profile, and prune dangling images
+./manage.sh update all --apply --prune
 ```
+
+> [!NOTE]
+> `update --apply` prints the Hermes Agent version before and after updating. If the configuration schema is automatically migrated, a backup of the previous config is saved under `data/backups/config/`.
 
 ---
 
@@ -213,6 +255,28 @@ Then navigate to `http://localhost:9119` in your browser.
 2. **Switching `data/config.yaml` for Full Stack (Firecrawl)**
    The auto-initialized `data/config.yaml` defaults to `extract_backend: "none"` optimized for the lightweight `search` profile.
    When running the full stack with Firecrawl (`./manage.sh full up`), change `extract_backend` to `"firecrawl"` in `data/config.yaml`.
+
+3. **One Container = One Process (Sidecar Isolation)**
+   Do not co-locate extra persistent apps, proxies, or workers inside the `hermes` container. Isolate them as separate sidecar containers in `docker-compose.override.yml` (see `docker-compose.override.yml.example`).
+
+4. **Keep `hooks/post-up.sh` Stateless**
+   Use `hooks/post-up.sh` strictly for stateless post-startup checks or notifications. Never use it to launch persistent background daemons.
+
+5. **Run Repository Operations as Non-`root`**
+   Run `git pull` and `./manage.sh` as a non-`root` user (member of the `docker` group) to avoid file ownership drift and unnecessary privileges.
+
+6. **Staged Upgrades & Rollback (Tag Pinning)**
+   Pin `HERMES_IMAGE` and `SEARXNG_IMAGE` to explicit tags in `.env`, validate updates in a staging environment first, and then promote to production. To roll back on failure:
+   1. Revert `HERMES_IMAGE` and/or `SEARXNG_IMAGE` in `.env` to the previous known-good tag.
+   2. Recreate the affected services:
+      ```bash
+      # Roll back Hermes gateway only
+      ./manage.sh update gateway --apply
+
+      # Reapply the full saved data/.last_run profile (including SearXNG if enabled)
+      ./manage.sh update all --apply
+      ```
+   3. If a config schema migration occurred, restore the previous config from `data/backups/config/` and restart `gateway`.
 
 ---
 
