@@ -145,18 +145,71 @@ handle_update() {
 
     if [ "$do_apply" -eq 1 ]; then
         local last_file="$DIR/data/.last_run"
-        local dash_val="1"
-        if [ -f "$last_file" ] && grep -q "^bot up" "$last_file" 2>/dev/null; then
-            dash_val="0"
+        local last_run="search up"
+        if [ -f "$last_file" ]; then
+            local saved_run
+            saved_run=$(head -n 1 "$last_file" | tr -d '\r')
+            if [ -n "$saved_run" ]; then
+                last_run="$saved_run"
+            fi
         fi
+
+        local dash_val="1"
+        local mode="search"
+        local -a compose_profile_args=(--profile search)
+        case "$last_run" in
+            "bot up"*)
+                dash_val="0"
+                mode="bot"
+                compose_profile_args=(--profile search)
+                ;;
+            "search up"*)
+                dash_val="1"
+                mode="search"
+                compose_profile_args=(--profile search)
+                ;;
+            "gateway up"*|"hermes up"*)
+                dash_val="1"
+                mode="gateway"
+                compose_profile_args=()
+                ;;
+            "full up"*|"all up"*)
+                dash_val="1"
+                mode="full"
+                compose_profile_args=(--profile search)
+                ;;
+            *)
+                dash_val="1"
+                mode="search"
+                compose_profile_args=(--profile search)
+                ;;
+        esac
+
         if [ "$scope" = "gateway" ]; then
-            echo "Hermes Gateway コンテナのみを再作成しています (--no-deps, HERMES_DASHBOARD=$dash_val)..."
-            HERMES_DASHBOARD="$dash_val" docker compose --profile search up -d --no-deps gateway
+            echo "Hermes Gateway コンテナのみを再作成しています (mode=$mode, --no-deps, HERMES_DASHBOARD=$dash_val)..."
+            HERMES_DASHBOARD="$dash_val" docker compose "${compose_profile_args[@]}" up -d --no-deps gateway
         else
-            echo "構成を再適用しています (HERMES_DASHBOARD=$dash_val)..."
-            HERMES_DASHBOARD="$dash_val" docker compose --profile search up -d
+            echo "構成を再適用しています (last_run='$last_run', mode=$mode, HERMES_DASHBOARD=$dash_val)..."
+            if [ "$mode" = "gateway" ]; then
+                HERMES_DASHBOARD="$dash_val" docker compose up -d gateway
+            else
+                HERMES_DASHBOARD="$dash_val" docker compose --profile search up -d
+            fi
+            if [ "$mode" = "full" ] && [ -d "$DIR/services/firecrawl/src" ]; then
+                "$DIR/services/firecrawl/run.sh" up
+            fi
         fi
         run_post_up_hook
+        if [ "$scope" = "gateway" ] || [ "$mode" = "gateway" ]; then
+            echo "=== コンテナ稼働状況 (gateway) ==="
+            docker compose ps gateway
+        else
+            echo "=== コンテナ稼働状況 ==="
+            docker compose --profile search ps
+            if [ "$mode" = "full" ] && [ -d "$DIR/services/firecrawl/src" ]; then
+                "$DIR/services/firecrawl/run.sh" status || true
+            fi
+        fi
         local after_ver
         after_ver=$(get_hermes_version)
         echo "更新後バージョン: $after_ver"
