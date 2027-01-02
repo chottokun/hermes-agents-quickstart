@@ -25,15 +25,16 @@ jobs:
         run: |
           docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.build.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.override.yml.example config -q
           docker compose -f services/searxng/docker-compose.yml config -q
 
       - name: Check Shell Scripts Syntax
         run: |
-          bash -n manage.sh services/firecrawl/setup.sh services/firecrawl/run.sh
+          bash -n manage.sh services/firecrawl/setup.sh services/firecrawl/run.sh hooks/post-up.sh.example
 
       - name: Run ShellCheck
         run: |
-          shellcheck manage.sh services/firecrawl/setup.sh services/firecrawl/run.sh
+          shellcheck manage.sh services/firecrawl/setup.sh services/firecrawl/run.sh hooks/post-up.sh.example
 
       - name: Validate YAML Syntax
         run: |
@@ -46,6 +47,7 @@ jobs:
               '.github/dependabot.yml',
               'docker-compose.yml',
               'docker-compose.build.yml',
+              'docker-compose.override.yml.example',
               'services/searxng/docker-compose.yml'
           ]
           for f in files:

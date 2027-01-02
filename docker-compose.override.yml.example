@@ -1,0 +1,48 @@
+# ホスト固有の拡張用 Docker Compose オーバーライド ひな形
+#
+# 使用方法:
+#   cp docker-compose.override.yml.example docker-compose.override.yml
+#   （docker-compose.override.yml は .gitignore 対象のため Git に含まれません）
+#
+# 設計原則:
+#   - 1コンテナ = 1プロセス原則を守り、追加の常駐アプリ・プロキシ・ワーカー等は
+#     hermes コンテナ内に同居させず、下記の例のように別サイドカーコンテナとして分離する。
+#   - 本ファイル単体で YAML パース・アンカー解決できるよう x-logging を再定義する。
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ----------------------------------------------------
+  # サイドカーサービスの最小権限サンプル
+  # 実際のイメージ・コマンド・環境変数・ボリュームに置き換えて利用してください。
+  # ----------------------------------------------------
+  example-sidecar:
+    image: alpine:3.21
+    restart: unless-stopped
+    networks:
+      - agent_internal
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    command: ["sh", "-c", "echo 'Replace with your sidecar service' && sleep infinity"]
+
+  # ----------------------------------------------------
+  # 既存 gateway サービスへの軽微な設定追加が必要な場合の例
+  # ※ 常駐プロセスを hermes コンテナ内で追加起動しないでください。
+  # ----------------------------------------------------
+  # gateway:
+  #   environment:
+  #     - CUSTOM_SIDECAR_URL=http://example-sidecar:8080
+  #   volumes:
+  #     - ./custom-config:/etc/custom-config:ro
